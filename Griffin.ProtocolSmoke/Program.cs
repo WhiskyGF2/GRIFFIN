@@ -3,7 +3,7 @@
 // It never touches the user's game client. Test account credentials come from args/env, never hardcoded secrets.
 //
 // Usage: dotnet run --project Griffin.ProtocolSmoke -- [--http https://127.0.0.1] [--tcp 127.0.0.1:7001]
-//            [--email smoke@local.test] [--password <pw>] [--scenario all|darkov|darkovroom|weekly|party|rouge|roguelegacy|roguemigrate|bugs|login|calendar|inventory|store|mail|profile|prefs|formation|gun|weapon|love|items|cumulative|controlroom|restored|provision|provisionlogin|mods|talents|garden|cooking|equip|lobby|guild|display|locked|battlepass|gacha|dorm|regress]
+//            [--email smoke@local.test] [--password <pw>] [--initial-item1 <expected balance>] [--scenario all|darkov|darkovroom|weekly|party|rouge|roguelegacy|roguemigrate|bugs|login|calendar|inventory|store|mail|profile|prefs|formation|gun|weapon|love|items|cumulative|controlroom|restored|provision|provisionlogin|mods|talents|garden|cooking|cooking-reset|equip|lobby|guild|display|locked|battlepass|gacha|dorm|regress]
 using System.Net.Sockets;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -85,8 +85,15 @@ Check("login: SC_Login received", login.Any(p => p.Message is SC_Login));
 Check("login: SC_Resource received", login.Any(p => p.Message is SC_Resource));
 Check("login: SC_Sync received", login.Any(p => p.Message is SC_Sync));
 var loginResource = login.Select(p => p.Message).OfType<SC_Resource>().FirstOrDefault();
-Check("login: resource balances come from the database (item 1 = 123456789 for a new account)",
-    loginResource is not null && loginResource.Res.ResourceEx.Count > 1 && loginResource.Res.ResourceEx[1] == 123456789);
+// A new account uses FreshStartOptions.InitialResources unless the server creates veterans.
+// --initial-item1 overrides the starting balance when the server runs with a different environment.
+int startingItem1 = opts.TryGetValue("initial-item1", out var initialItem1)
+    ? int.Parse(initialItem1)
+    : Environment.GetEnvironmentVariable("GRIFFIN_FRESH_START") == "0" ? 123456789 : 875;
+const int firstDishMilestoneReward = 10;
+int expectedItem1 = scenario == "cooking-reset" ? startingItem1 + firstDishMilestoneReward : startingItem1;
+int actualItem1 = loginResource?.Res?.ResourceEx.Count > 1 ? loginResource.Res.ResourceEx[1] : -1;
+Check($"login: item 1 balance is {expectedItem1}", actualItem1 == expectedItem1, $"actual={actualItem1}");
 Check("login: commander stamina is present as type-resource 101",
     loginResource is not null
     && loginResource.Res.StaminaTypeResource.TryGetValue(101, out var loginStamina)
@@ -4379,6 +4386,30 @@ if (scenario is "all" or "battlepass")
     Check("battlepass: shared tasks answer that the task does not exist", shared?.State == BpShareTaskState.NoExist);
 }
 
+// Run on the same isolated account after "cooking" and the next 05:00 China reset.
+// Try to gift the leftover dish first: refreshing the bag must not be required for expiry.
+if (scenario == "cooking-reset")
+{
+    main.Send(new CS_Guns());
+    uint gun = main.ReadFor(TimeSpan.FromSeconds(3)).Select(p => p.Message).OfType<SC_Guns>().FirstOrDefault()?.Guns.FirstOrDefault()?.Id ?? 0;
+    var stale = new CS_LobbyDishGift { Type = IKMBDMBBGMH.Property, GunId = gun };
+    stale.LIMCAHKNPFJ.Add(new CS_LobbyDishGift.Types.MOMMFHIJPBK { ItemId = 1741012, Rank = 4, Num = 1 });
+    main.Send(stale);
+    var refused = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).ToList();
+    Check("cooking-reset: yesterday's dish cannot be gifted before a refresh",
+        refused.Any(m => m is SC_ReportError { ErrorNo: -10015 })
+        && !refused.Any(m => m is SC_UpdateDishNum or SC_GunDishPropertyExpUp));
+    main.Send(new CS_DishBagInfo());
+    var bag = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).OfType<SC_DishBagInfo>().FirstOrDefault();
+    Check("cooking-reset: expired stacks are hidden", bag?.Info?.DABKAEIBBGA.Count == 0);
+    main.Send(new CS_LobbyCookingInfo());
+    var info = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).OfType<SC_LobbyCookingInfo>().FirstOrDefault()?.Info;
+    Check("cooking-reset: proficiency, milestone, claim and favourite survive",
+        info is { CLLCFMCMONP: 5 } && info.DJCLEPBDFJD.TryGetValue(1, out var group) && group.CJMDEFFJFLM == 1
+        && group.GMEAMJPGLBH.TryGetValue(1741001, out var flags) && flags.NHOAAJOECCK && flags.BGJNHNFFEKK);
+}
+
+uint? cookingGiftRecipient = null;
 if (scenario == "cooking")
 {
     // Lobby kitchen and café (opt-in: needs ingredients and hash leaves the account does not have; run seed-items.py first:
@@ -4386,6 +4417,7 @@ if (scenario == "cooking")
     main.Send(new CS_Guns());
     uint cookGun = main.ReadFor(TimeSpan.FromSeconds(3)).Select(p => p.Message).OfType<SC_Guns>().FirstOrDefault()?.Guns.FirstOrDefault()?.Id ?? 0;
 
+    cookingGiftRecipient = cookGun;
     // Level-ups of the dinner buff (LobbyCookBuffData col 13 = 1610000:100) and of a coffee kind (LobbyCafeBuffData col 12 = 1610000:300)
     main.Send(new CS_LobbyCookBuffUpgrade { Type = 1 });
     var buffUp = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).ToList();
@@ -4450,7 +4482,10 @@ if (scenario == "cooking")
 
     main.Send(new CS_LobbyDishIndexMilestoneClaim { GroupId = 1 });
     var milestone = main.ReadFor(TimeSpan.FromSeconds(2));
-    Check("cooking: milestone 1 (1 dish) is claimable once", milestone.Select(p => p.Message).OfType<SC_LobbyDishIndexMilestoneClaim>().Any(m => m.GroupId == 1 && m.Level == 1));
+    Check("cooking: milestone 1 (1 dish) grants its item 1 reward",
+        milestone.Any(p => p.Message is SC_LobbyDishIndexMilestoneClaim { GroupId: 1, Level: 1 })
+        && milestone.Select(p => p.Message).OfType<SC_ResourceUpdate>()
+            .Any(u => u.ResourceEx.GetValueOrDefault(1u) == startingItem1 + firstDishMilestoneReward));
     main.Send(new CS_LobbyDishIndexMilestoneClaim { GroupId = 1 });
     Check("cooking: milestone 2 (3 dishes) is refused with one dish", !main.ReadFor(TimeSpan.FromSeconds(1)).Any(p => p.Message is SC_LobbyDishIndexMilestoneClaim));
 
@@ -4484,12 +4519,30 @@ if (scenario == "cooking")
 
     main.Send(Gift(IKMBDMBBGMH.Property, (1741006, 1), (1741012, 1)));
     Check("cooking: property dishes of different properties cannot be gifted together", !main.ReadFor(TimeSpan.FromSeconds(1)).Any(p => p.Message is SC_GunDishPropertyExpUp));
+    // Dish 1741006 raises defence (primary 1, sub 1). The total packs all tracks, one byte per stat.
+    void CheckDefenceGift(uint expectedPoints, uint remaining)
+    {
+        main.Send(Gift(IKMBDMBBGMH.Property, (1741006, 1)));
+        var reply = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).ToList();
+        var prop = reply.OfType<SC_GunDishPropertyExpUp>().SingleOrDefault();
+        Check($"cooking: defence satiety reaches {expectedPoints}, still below level 1",
+            prop is { FKONCECGFFM: 1, LOJOMOMJLPB: 1, EMOLDIANHCJ: 0 } && prop.GunId == cookGun
+            && ((prop.EEPPFPLKGKN >> 8) & 0xff) == expectedPoints,
+            $"packed={prop?.EEPPFPLKGKN} level={prop?.EMOLDIANHCJ}");
+        Check($"cooking: {remaining} defence dishes remain after the gift",
+            reply.OfType<SC_UpdateDishNum>().Any(d => d.ItemId == 1741006 && d.Rank == 4 && d.Num == remaining));
+    }
+    CheckDefenceGift(4, 1);
+    CheckDefenceGift(8, 0);
+    main.Send(new CS_DishBagInfo());
+    var afterGifts = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).OfType<SC_DishBagInfo>().FirstOrDefault();
+    Check("cooking: the last defence dish left the bag, the other property dish is still there",
+        afterGifts is not null && !afterGifts.Info.DABKAEIBBGA.ContainsKey(1741006) && afterGifts.Info.DABKAEIBBGA.ContainsKey(1741012));
     main.Send(Gift(IKMBDMBBGMH.Property, (1741006, 1)));
-    var prop1 = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).OfType<SC_GunDishPropertyExpUp>().FirstOrDefault();
-    Check("cooking: one property dish gives 4 satiety (below level 1)", prop1 is not null && prop1.GunId == cookGun && prop1.EEPPFPLKGKN == 4 && prop1.EMOLDIANHCJ == 0, $"total={prop1?.EEPPFPLKGKN} level={prop1?.EMOLDIANHCJ}");
-    main.Send(Gift(IKMBDMBBGMH.Property, (1741006, 1)));
-    var prop2 = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).OfType<SC_GunDishPropertyExpUp>().FirstOrDefault();
-    Check("cooking: the second one reaches 8 satiety, still level 0 (level 1 needs 10)", prop2 is not null && prop2.EEPPFPLKGKN == 8 && prop2.EMOLDIANHCJ == 0, $"total={prop2?.EEPPFPLKGKN} level={prop2?.EMOLDIANHCJ}");
+    var retry = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).ToList();
+    Check("cooking: retrying the last gift neither spends another dish nor grants satiety",
+        retry.Any(m => m is SC_ReportError { ErrorNo: -10015 })
+        && !retry.Any(m => m is SC_UpdateDishNum or SC_GunDishPropertyExpUp));
 
     // daily dinner and coffee
     main.Send(new CS_LobbyBuffInfo());
@@ -4498,13 +4551,25 @@ if (scenario == "cooking")
     main.Send(new CS_LobbyStartCook { Type = 1, GunId = cookGun });
     var start1 = main.ReadFor(TimeSpan.FromSeconds(2));
     var startMsg = start1.Select(p => p.Message).OfType<SC_LobbyStartCook>().FirstOrDefault();
-    Check("cooking: the first dinner of the day is free and activates group 1", startMsg is not null && startMsg.KFNCPJPPGEF == 1 && startMsg.Result == 1 && startMsg.LHGLNJNFIPM && !start1.Any(p => p.Message is SC_Items));
+    // R-46: the client reads a LobbyCookBuffData row. We upgraded group 1 to level 2 above.
+    const uint upgradedDinnerRow = 2;
+    Check("cooking: the first dinner is free and uses group 1 at level 2",
+        startMsg is { Type: 1, KFNCPJPPGEF: upgradedDinnerRow, Result: 1, LHGLNJNFIPM: true }
+        && !start1.Any(p => p.Message is SC_Items), $"row={startMsg?.KFNCPJPPGEF}");
     main.Send(new CS_LobbyBuffInfo());
     var buff1 = main.ReadFor(TimeSpan.FromSeconds(2)).Select(p => p.Message).OfType<SC_LobbyBuffInfo>().FirstOrDefault();
-    Check("cooking: the buff info keeps the dinner (survives a new request)", buff1 is not null && buff1.KFNCPJPPGEF == 1 && buff1.LHGLNJNFIPM);
+    Check("cooking: the buff info keeps the upgraded dinner row",
+        buff1 is { KFNCPJPPGEF: upgradedDinnerRow, LHGLNJNFIPM: true }, $"row={buff1?.KFNCPJPPGEF}");
+    // Earlier claims can replenish leaves. Compare against the actual balance before dinner.
+    main.Send(new CS_Items());
+    int leavesBefore = main.ReadFor(TimeSpan.FromSeconds(3)).Select(p => p.Message).OfType<SC_Items>()
+        .LastOrDefault(i => i.Items.ContainsKey(1610000u))?.Items[1610000u] ?? -1;
     main.Send(new CS_LobbyStartCook { Type = 2, GunId = cookGun });
     var start2 = main.ReadFor(TimeSpan.FromSeconds(2));
-    Check("cooking: a second dinner costs 20 hash leaves", start2.Any(p => p.Message is SC_LobbyStartCook) && start2.Select(p => p.Message).OfType<SC_Items>().Any(i => i.Items.ContainsKey(1610000u)));
+    Check("cooking: a second dinner costs 20 hash leaves",
+        leavesBefore >= 20 && start2.Any(p => p.Message is SC_LobbyStartCook { Type: 2 })
+        && start2.Select(p => p.Message).OfType<SC_Items>().Any(i => i.Items.TryGetValue(1610000u, out int left) && left == leavesBefore - 20),
+        $"before={leavesBefore}");
     main.Send(new CS_LobbyStartCook { Type = 99, GunId = cookGun });
     Check("cooking: an unknown dinner group is refused", !main.ReadFor(TimeSpan.FromSeconds(1)).Any(p => p.Message is SC_LobbyStartCook));
 
@@ -5815,6 +5880,14 @@ var relogin = again.ReadFor(TimeSpan.FromSeconds(20));
 again.Dump("reconnect", relogin);
 Check("reconnect: SC_Login received", relogin.Any(p => p.Message is SC_Login));
 var reloginUser = relogin.Select(p => p.Message).OfType<SC_Login>().FirstOrDefault()?.User;
+if (cookingGiftRecipient is uint recipient)
+{
+    again.Send(new CS_Guns());
+    var doll = again.ReadFor(TimeSpan.FromSeconds(3)).Select(p => p.Message).OfType<SC_Guns>()
+        .SelectMany(p => p.Guns).FirstOrDefault(g => g.Id == recipient);
+    Check("cooking: defence satiety is still 8 after reconnecting",
+        doll is not null && ((doll.HEENBCJCHFG >> 8) & 0xff) == 8, $"packed={doll?.HEENBCJCHFG}");
+}
 if (changedName is not null)
     Check("profile: name, motto and title survive the next login", reloginUser is not null && reloginUser.Name == changedName && reloginUser.Motto == "protocol smoke" && reloginUser.Title == changedTitle,
         $"name={reloginUser?.Name} motto={reloginUser?.Motto} title={reloginUser?.Title}");

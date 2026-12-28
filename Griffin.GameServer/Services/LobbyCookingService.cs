@@ -28,7 +28,18 @@ namespace Griffin.GameServer.Services
         public Dictionary<uint, DishFlags> Dishes { get; set; } = [];
         /// <summary>Milestone group → highest claimed level.</summary>
         public Dictionary<uint, uint> Milestones { get; set; } = [];
+        // All cooked dishes expire at the same 05:00 China reset. Permanent progress has no expiry.
         public List<BagDish> Bag { get; set; } = [];
+        public long BagDay { get; set; } = -1;
+
+        internal CookState WithEmptyBag(long day)
+        {
+            // AccountStateService caches the object. A read or a refused gift must not mutate it.
+            var copy = (CookState)MemberwiseClone();
+            copy.Bag = [];
+            copy.BagDay = day;
+            return copy;
+        }
         public long DinnerDay { get; set; } = -1;
         public uint DinnerType { get; set; }
         public uint DinnerGun { get; set; }
@@ -164,7 +175,7 @@ namespace Griffin.GameServer.Services
             lock (Gate)
             {
                 Activities bag = new();
-                foreach (BagDish entry in Load(uid).Bag.Where(b => b.Count > 0))
+                foreach (BagDish entry in LoadDishBag(uid).Bag.Where(b => b.Count > 0))
                 {
                     if (!bag.DABKAEIBBGA.TryGetValue(entry.Dish, out Activities.Types.LoungeChatRoom? ranks))
                         bag.DABKAEIBBGA[entry.Dish] = ranks = new Activities.Types.LoungeChatRoom();
@@ -287,7 +298,7 @@ namespace Griffin.GameServer.Services
                 if (wildcardId != 0 && recipe is not null && TableFields.U(recipe, 1) != wildcardId)
                     Log.Warning("Cooking: the client sent recipe row {Sent} but the ingredients match row {Found}; using the latter.", wildcardId, TableFields.U(recipe, 1));
 
-                CookState state = Load(uid);
+                CookState state = LoadDishBag(uid);
                 uint rank = 0;
                 if (dish != 0)
                 {
@@ -396,7 +407,7 @@ namespace Griffin.GameServer.Services
                 if (gun is null)
                     return HNINDAOJCKP.GunNotFound;
 
-                CookState state = Load(uid);
+                CookState state = LoadDishBag(uid);
                 Dictionary<(uint Dish, uint Rank, uint Buff), uint> wanted = [];
                 foreach (var item in request.LIMCAHKNPFJ)
                 {
@@ -687,6 +698,23 @@ namespace Griffin.GameServer.Services
         }
 
         // ----- helpers -----
+
+        // Called under Gate, including when cooking or gifting without first refreshing the bag.
+        private CookState LoadDishBag(uint uid)
+        {
+            CookState state = Load(uid);
+            long today = Day(Now());
+            if (state.BagDay >= today)
+                return state;
+            if (state.BagDay >= 0 || state.Bag.Count == 0)
+                return state.WithEmptyBag(today);
+
+            // A legacy bag has no cooking date. Keep it for its first observed game day.
+            // Persist that date once so reconnecting tomorrow cannot extend its lifetime.
+            state.BagDay = today;
+            Save(uid, state);
+            return state;
+        }
 
         private static BagDish AddToBag(CookState state, uint dish, uint rank, uint buff, uint count)
         {
